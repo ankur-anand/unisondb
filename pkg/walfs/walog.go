@@ -224,6 +224,11 @@ type WALog struct {
 	markerValidator MarkerValidator
 
 	recoveryErr atomic.Pointer[error]
+
+	// syncNotify is closed and replaced each time a segment's synced offset
+	// advances, waking durable-only readers.
+	syncNotifyMu sync.Mutex
+	syncNotify   chan struct{}
 }
 
 // NewWALog returns an initialized WALog that manages the segments in the provided dir with the given ext.
@@ -246,6 +251,7 @@ func NewWALog(dir string, ext string, opts ...WALogOptions) (*WALog, error) {
 		pendingDeletion:     make(map[SegmentID]*Segment),
 		rotationCallback:    func() {},
 		dirSyncer:           DirectorySyncFunc(syncDir),
+		syncNotify:          make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -279,6 +285,7 @@ func (wl *WALog) openSegment(id uint32) (*Segment, error) {
 		WithSegmentSize(wl.maxSegmentSize),
 		WithSyncOption(wl.forceSyncEveryWrite),
 		WithSegmentDirectorySyncer(wl.dirSyncer),
+		WithSegmentSyncHook(wl.notifySynced),
 	}
 	if wl.customMarker != 0 {
 		opts = append(opts, WithSegmentCustomMarker(wl.customMarker))
@@ -423,23 +430,58 @@ func (wl *WALog) lookupIndex(idx uint64) (RecordPosition, bool) {
 }
 
 // Sync flushes the current active segment's data to disk.
+//
+// The flush runs outside writeMu, so appends are not held up by it: the active
+// segment is pinned under the lock, which keeps it mapped until the flush ends.
 func (wl *WALog) Sync() error {
 	wl.writeMu.Lock()
-	defer wl.writeMu.Unlock()
 	if err := wl.RecoveryError(); err != nil {
+		wl.writeMu.Unlock()
 		return err
 	}
 	activeSegment := wl.currentSegment
 	if activeSegment == nil {
+		wl.writeMu.Unlock()
 		return errors.New("no active segment")
 	}
 	if activeSegment.closed.Load() {
+		wl.writeMu.Unlock()
 		return nil
 	}
+	activeSegment.incrRef()
+	wl.writeMu.Unlock()
+	defer activeSegment.releaseRef()
+
 	if err := activeSegment.Sync(); err != nil {
 		return fmt.Errorf("%w: %v", ErrFsync, err)
 	}
 	return nil
+}
+
+// SyncNotify returns a channel that is closed the next time any segment's
+// synced offset advances. Take it before reading, so a sync that lands after
+// the read still wakes the caller.
+func (wl *WALog) SyncNotify() <-chan struct{} {
+	wl.syncNotifyMu.Lock()
+	defer wl.syncNotifyMu.Unlock()
+	return wl.syncNotify
+}
+
+func (wl *WALog) notifySynced() {
+	wl.syncNotifyMu.Lock()
+	defer wl.syncNotifyMu.Unlock()
+	close(wl.syncNotify)
+	wl.syncNotify = make(chan struct{})
+}
+
+// HasUnsynced reports whether the active segment holds bytes not yet synced.
+// Older segments were synced when they were sealed.
+func (wl *WALog) HasUnsynced() bool {
+	seg := wl.Current()
+	if seg == nil {
+		return false
+	}
+	return seg.SyncedOffset() < seg.WriteOffset()
 }
 
 // Commit advances the committed position to the given position.
@@ -1304,6 +1346,15 @@ func WithDecoder(decoder RecordDecoder) ReaderOption {
 	}
 }
 
+// WithDurableOnly makes the reader stop at each segment's synced offset, so it
+// never returns a record a crash could still lose. At the synced offset of an
+// unsealed segment Next returns ErrNoNewData; use SyncNotify to wait for more.
+func WithDurableOnly() ReaderOption {
+	return func(r *Reader) {
+		r.durableOnly = true
+	}
+}
+
 // Reader represents a high-level sequential reader over a WALog.
 // It reads across all available WAL segments in order, automatically
 // advancing from one segment to the next.
@@ -1316,6 +1367,7 @@ type Reader struct {
 	currentReader *SegmentReader
 	startOffset   int64
 	decoder       RecordDecoder
+	durableOnly   bool
 }
 
 // NewReader returns a new Reader that sequentially reads all segments in the WALog,
@@ -1369,6 +1421,7 @@ func (r *Reader) Next() ([]byte, RecordPosition, error) {
 				return nil, NilRecordPosition, fmt.Errorf("%w: segment %d", ErrSegmentUnavailable, seg.ID())
 			}
 			r.segmentIndex++
+			reader.durableOnly = r.durableOnly
 			// make sure to advance to correct offset
 			if r.segmentIndex == 1 && r.startOffset > segmentHeaderSize {
 				reader.readOffset = r.startOffset

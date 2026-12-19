@@ -345,6 +345,65 @@ func (e *Engine) WaitForAppendOrDone(callerDone chan struct{}, lastSeen *Offset)
 	}
 }
 
+// DurableWait holds the notifications a durable-only reader waits on. Take it
+// with PrepareDurableWait before reading, so an append or sync that lands
+// while reading still wakes the wait.
+type DurableWait struct {
+	appended <-chan struct{}
+	synced   <-chan struct{}
+}
+
+// PrepareDurableWait snapshots the append and sync notifications.
+func (e *Engine) PrepareDurableWait() DurableWait {
+	e.notifierMu.RLock()
+	appended := e.appendNotify
+	e.notifierMu.RUnlock()
+	return DurableWait{appended: appended, synced: e.walIO.WAL().SyncNotify()}
+}
+
+// durableRetryInterval bounds a wait on a requested sync. A sync can end
+// without advancing the synced offset (a non-fatal error, a closed segment, or
+// one voided by a truncation); the caller then reads again and asks again,
+// rather than waiting for an interval sync that may never come.
+const durableRetryInterval = 50 * time.Millisecond
+
+// WaitForDurableOrDone blocks until records may have become durable since w
+// was taken, or callerDone is closed. If the WAL holds unsynced records it
+// asks for a sync instead of waiting for the next interval.
+func (e *Engine) WaitForDurableOrDone(callerDone chan struct{}, w DurableWait) error {
+	if e.walIO.WAL().HasUnsynced() {
+		e.RequestSync()
+		retry := time.NewTimer(durableRetryInterval)
+		defer retry.Stop()
+		select {
+		case <-callerDone:
+			return context.Canceled
+		case <-w.synced:
+			return nil
+		case <-retry.C:
+			return nil
+		}
+	}
+	// Nothing to sync yet: an append makes something to sync.
+	select {
+	case <-callerDone:
+		return context.Canceled
+	case <-w.synced:
+		return nil
+	case <-w.appended:
+		return nil
+	}
+}
+
+// RequestSync asks the WAL sync worker for a sync without waiting for it.
+// Requests made while one is pending share its sync.
+func (e *Engine) RequestSync() {
+	select {
+	case e.syncReq <- struct{}{}:
+	default:
+	}
+}
+
 func hasNewWriteSince(current, lastSeen *Offset) bool {
 	if lastSeen == nil {
 		return true
@@ -695,6 +754,14 @@ func (e *Engine) Close(ctx context.Context) error {
 
 type Reader = wal.Reader
 
+// ReaderOption configures a Reader.
+type ReaderOption = wal.ReaderOption
+
+// WithDurableOnly makes a reader return only records synced to disk.
+func WithDurableOnly() ReaderOption {
+	return wal.WithDurableOnly(true)
+}
+
 // NewReader return a reader that reads from the beginning, until EOF is encountered.
 // It returns io.EOF when it reaches end of file.
 func (e *Engine) NewReader() (*Reader, error) {
@@ -737,8 +804,8 @@ func (e *Engine) NewReaderWithStart(startPos *Offset) (r *Reader, err error) {
 // and supports tail-following behavior.
 // It returns ErrNoNewData when no new entries are available *yet*,
 // instead of io.EOF.
-func (e *Engine) NewReaderWithTail(startPos *Offset) (*Reader, error) {
-	opts := []wal.ReaderOption{wal.WithActiveTail(true)}
+func (e *Engine) NewReaderWithTail(startPos *Offset, options ...ReaderOption) (*Reader, error) {
+	opts := append([]wal.ReaderOption{wal.WithActiveTail(true)}, options...)
 	if startPos == nil {
 		return e.walIO.NewReader(opts...)
 	}
@@ -748,10 +815,13 @@ func (e *Engine) NewReaderWithTail(startPos *Offset) (*Reader, error) {
 // NewReaderFromLSN creates a WAL reader starting at the given LSN.
 // It finds the segment containing the LSN and positions the reader appropriately.
 // If tail is true, it supports tail-following behavior (returns ErrNoNewData instead of EOF).
-func (e *Engine) NewReaderFromLSN(startLSN uint64, tail bool) (*Reader, error) {
+func (e *Engine) NewReaderFromLSN(startLSN uint64, tail bool, options ...ReaderOption) (*Reader, error) {
 	if startLSN == 0 {
 		if tail {
-			return e.NewReaderWithTail(nil)
+			return e.NewReaderWithTail(nil, options...)
+		}
+		if len(options) > 0 {
+			return e.walIO.NewReader(options...)
 		}
 		return e.NewReader()
 	}
@@ -769,7 +839,10 @@ func (e *Engine) NewReaderFromLSN(startLSN uint64, tail bool) (*Reader, error) {
 	}
 
 	if tail {
-		return e.NewReaderWithTail(startOffset)
+		return e.NewReaderWithTail(startOffset, options...)
+	}
+	if len(options) > 0 {
+		return e.walIO.NewReaderWithStart(startOffset, options...)
 	}
 	return e.NewReaderWithStart(startOffset)
 }

@@ -157,6 +157,9 @@ type Engine struct {
 	coalesceDuration time.Duration
 	notifierMu       sync.RWMutex
 	appendNotify     chan struct{}
+	// syncReq asks the WAL sync worker for an immediate sync. One slot:
+	// requests that arrive while one is pending share its sync.
+	syncReq chan struct{}
 
 	taggedScope    umetrics.Scope
 	changeNotifier ChangeNotifier
@@ -227,6 +230,7 @@ func NewStorageEngine(dataDir, namespace string, conf *EngineConfig) (result *En
 	}
 
 	engine.appendNotify = make(chan struct{})
+	engine.syncReq = make(chan struct{}, 1)
 	// Start workers only after initialization succeeds. Recovery can queue a
 	// metadata sync request in fsyncReqSignal before the workers start.
 	engine.asyncMemTableFlusher(ctx)
@@ -703,26 +707,34 @@ func (e *Engine) asyncMemTableFlusher(ctx context.Context) {
 	}()
 }
 
+// syncWalAtInterval syncs the WAL every SyncInterval, and whenever a durable-only
+// replicator asks for it through syncReq.
 func (e *Engine) syncWalAtInterval(ctx context.Context) {
-	if e.config.WalConfig.SyncInterval > 0 {
-		e.wg.Add(1)
-		go func() {
-			defer e.wg.Done()
+	if e.config.WalConfig.SyncInterval <= 0 && e.syncReq == nil {
+		return
+	}
+	e.wg.Add(1)
+	go func() {
+		defer e.wg.Done()
+		var tick <-chan time.Time
+		if e.config.WalConfig.SyncInterval > 0 {
 			ticker := time.NewTicker(e.config.WalConfig.SyncInterval)
 			defer ticker.Stop()
-			for {
-				select {
-				case <-ticker.C:
-					err := e.walSyncer.Sync()
-					if errors.Is(err, wal.ErrWalFSync) {
-						log.Fatalf("[unisondb.dbkernel] wal fsync failed: %v", err)
-					}
-				case <-ctx.Done():
-					return
-				}
+			tick = ticker.C
+		}
+		for {
+			select {
+			case <-tick:
+			case <-e.syncReq:
+			case <-ctx.Done():
+				return
 			}
-		}()
-	}
+			err := e.walSyncer.Sync()
+			if errors.Is(err, wal.ErrWalFSync) {
+				log.Fatalf("[unisondb.dbkernel] wal fsync failed: %v", err)
+			}
+		}
+	}()
 }
 
 func (e *Engine) fsyncBtreeAtInterval(ctx context.Context) {

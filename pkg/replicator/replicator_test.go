@@ -165,12 +165,8 @@ func TestReplicator_ContextCancelledBeforeLoop(t *testing.T) {
 }
 
 func TestReplicator_SendFuncBlockedCtxDone(t *testing.T) {
-	baseDir := t.TempDir()
-	namespace := "test_sendfunc_ctxdone"
-
-	engine, err := dbkernel.NewStorageEngine(baseDir, namespace, dbkernel.NewDefaultEngineConfig())
-	assert.NoError(t, err)
-	t.Cleanup(func() { _ = engine.Close(context.Background()) })
+	// Records must be durable to be shipped; sync each write.
+	engine := newSyncOnWriteEngine(t, "test_sendfunc_ctxdone")
 
 	for i := 0; i < 10; i++ {
 		key := gofakeit.UUID()
@@ -185,18 +181,14 @@ func TestReplicator_SendFuncBlockedCtxDone(t *testing.T) {
 	rep := NewReplicator(engine, 3, 1*time.Second, 0, "test-engine")
 	close(rep.ctxDone)
 
-	err = rep.replicateFromReader(ctx, recvChan)
+	err := rep.replicateFromReader(ctx, recvChan)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, rep.reader, "reader should be nil after close")
 }
 
 func TestReplicator_ReleasesBatchWhenCtxDone(t *testing.T) {
-	baseDir := t.TempDir()
-	namespace := "pool_release"
-
-	engine, err := dbkernel.NewStorageEngine(baseDir, namespace, dbkernel.NewDefaultEngineConfig())
-	assert.NoError(t, err)
-	t.Cleanup(func() { _ = engine.Close(context.Background()) })
+	// Records must be durable to be shipped; sync each write.
+	engine := newSyncOnWriteEngine(t, "pool_release")
 
 	assert.NoError(t, engine.PutKV([]byte("k"), []byte("v")))
 
@@ -205,7 +197,7 @@ func TestReplicator_ReleasesBatchWhenCtxDone(t *testing.T) {
 	close(rep.ctxDone)
 
 	recordsChan := make(chan []*v1.WALRecord)
-	err = rep.replicateFromReader(context.Background(), recordsChan)
+	err := rep.replicateFromReader(context.Background(), recordsChan)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Nil(t, rep.reader, "reader should be nil after close")
 

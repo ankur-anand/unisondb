@@ -96,12 +96,15 @@ func (r *Replicator) Replicate(ctx context.Context, recordsChan chan<- []*v1.WAL
 			return ctx.Err()
 		}
 
+		// Taken before reading, so a sync that lands while reading still wakes the wait.
+		durableWait := r.engine.PrepareDurableWait()
+
 		err := r.replicateFromReader(ctx, recordsChan)
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, dbkernel.ErrNoNewData) {
 			return err
 		}
 
-		err = r.engine.WaitForAppendOrDone(r.ctxDone, &r.lastOffset)
+		err = r.engine.WaitForDurableOrDone(r.ctxDone, durableWait)
 		if err != nil && !errors.Is(err, dbkernel.ErrWaitTimeoutExceeded) {
 			if r.reader != nil {
 				r.reader.Close()
@@ -178,7 +181,9 @@ func (r *Replicator) getReader() (*dbkernel.Reader, error) {
 		return r.reader, nil
 	}
 
-	reader, err := r.engine.NewReaderFromLSN(r.lastLSN, true)
+	// Ship only records synced to disk: a replica must never hold a record a
+	// crash of this node could lose, or the two histories fork. Not optional.
+	reader, err := r.engine.NewReaderFromLSN(r.lastLSN, true, dbkernel.WithDurableOnly())
 	if err != nil {
 		return nil, err
 	}
