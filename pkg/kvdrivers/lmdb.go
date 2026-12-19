@@ -563,11 +563,7 @@ func (l *LmdbEmbed) getColumns(
 		return err
 	}
 
-	for {
-		if !bytes.HasPrefix(k, prefix) {
-			break
-		}
-
+	for bytes.HasPrefix(k, prefix) {
 		columnKey := bytes.TrimPrefix(k, prefix)
 		if filter(columnKey) {
 			valCopy := make([]byte, len(v))
