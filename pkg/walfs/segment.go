@@ -136,6 +136,9 @@ type SegmentHeader struct {
 └──────────────────────────────────────────────────────────────┘
 */
 
+// errSegmentHeaderCRC reports a segment header whose CRC does not match.
+var errSegmentHeaderCRC = errors.New("segment metadata CRC mismatch")
+
 func decodeSegmentHeader(buf []byte) (*SegmentHeader, error) {
 	if len(buf) < 64 {
 		return nil, io.ErrUnexpectedEOF
@@ -144,10 +147,14 @@ func decodeSegmentHeader(buf []byte) (*SegmentHeader, error) {
 	crc := binary.LittleEndian.Uint32(buf[56:60])
 	computed := crc32.Checksum(buf[0:56], crcTable)
 	if crc != computed {
-		return nil, fmt.Errorf("segment metadata CRC mismatch: expected %08x, got %08x", crc, computed)
+		return nil, fmt.Errorf("%w: expected %08x, got %08x", errSegmentHeaderCRC, crc, computed)
 	}
+	return parseSegmentHeader(buf), nil
+}
 
-	meta := &SegmentHeader{
+// parseSegmentHeader reads the header fields without checking the CRC.
+func parseSegmentHeader(buf []byte) *SegmentHeader {
+	return &SegmentHeader{
 		Magic:          binary.LittleEndian.Uint32(buf[0:4]),
 		Version:        binary.LittleEndian.Uint32(buf[4:8]),
 		CreatedAt:      int64(binary.LittleEndian.Uint64(buf[8:16])),
@@ -157,7 +164,6 @@ func decodeSegmentHeader(buf []byte) (*SegmentHeader, error) {
 		Flags:          binary.LittleEndian.Uint32(buf[40:44]),
 		FirstLogIndex:  binary.LittleEndian.Uint64(buf[44:52]),
 	}
-	return meta, nil
 }
 
 // RecordPosition is the logical location of a record entry within a WAL Segment.
@@ -251,6 +257,9 @@ type Segment struct {
 	firstLogIndex uint64
 	firstLSN      atomic.Uint64 // lock-free copy of firstLogIndex for lookups
 
+	// expectedFirstLogIndex is set by recovery; see withExpectedFirstLogIndex.
+	expectedFirstLogIndex uint64
+
 	customMarker    uint32
 	markerValidator MarkerValidator
 }
@@ -283,6 +292,16 @@ func WithSegmentSize(size int64) func(*Segment) {
 func WithSegmentCustomMarker(marker uint32) func(*Segment) {
 	return func(s *Segment) {
 		s.customMarker = marker
+	}
+}
+
+// withExpectedFirstLogIndex sets the first log index recovery expects the
+// segment to hold: the next index after the previous segment. It is checked
+// only when the header has to be rebuilt, because its CRC no longer vouches
+// for the stored first index.
+func withExpectedFirstLogIndex(index uint64) func(*Segment) {
+	return func(s *Segment) {
+		s.expectedFirstLogIndex = index
 	}
 }
 
@@ -337,42 +356,12 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 	}()
 
 	offset := int64(segmentHeaderSize)
+	headerTorn := false
 	if isNew {
 		// for a new Segment file we initialize it with default metadata.
 		writeInitialMetadata(mmapData, s.customMarker)
-	} else {
-		// decode the Segment metadata header
-		meta, err := decodeSegmentHeader(mmapData[:segmentHeaderSize])
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode metadata: %w", err)
-		}
-		if meta.Magic != segmentMagicNumber || meta.Version != segmentHeaderVersion {
-			return nil, fmt.Errorf("unsupported WAL segment format: magic %08x version %d, want %08x version %d",
-				meta.Magic, meta.Version, segmentMagicNumber, segmentHeaderVersion)
-		}
-
-		if IsSealed(meta.Flags) && (meta.WriteOffset < segmentHeaderSize || meta.WriteOffset > s.mmapSize) {
-			return nil, fmt.Errorf("segment write offset %d outside file size %d", meta.WriteOffset, s.mmapSize)
-		}
-
-		storedMarker := binary.LittleEndian.Uint32(mmapData[52:56])
-		if s.markerValidator != nil {
-			if err := s.markerValidator(storedMarker); err != nil {
-				return nil, err
-			}
-		}
-
-		if IsSealed(meta.Flags) {
-			// for the sealed Segment our active offset is already saved
-			offset = meta.WriteOffset
-			s.isSealed.Store(true)
-		} else {
-			// while we trust the write offset we are scanning the Segment
-			// to find the true end of valid data for safe appends,
-			// while in most cases this would not happen but if crashed
-			// we don't know if the written header metadata offset is valid enough.
-			offset = s.scanForLastOffset()
-		}
+	} else if offset, headerTorn, err = s.readExistingHeader(); err != nil {
+		return nil, err
 	}
 	s.writeOffset.Store(offset)
 
@@ -385,22 +374,118 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 		return nil, err
 	}
 
+	if headerTorn {
+		// Check before the rebuilt header gets a valid CRC: after that, a
+		// wrong first index would pass every later open.
+		if err := s.checkTornFirstLogIndex(); err != nil {
+			return nil, err
+		}
+	}
+
 	if !isNew && !s.isSealed.Load() {
-		// Record the recovered end and count, and clear everything after the
-		// valid prefix. A crash can leave a later record intact behind a torn
-		// one; without clearing, a same-size append would reconnect it. Make
-		// both durable before this writer accepts appends.
-		binary.LittleEndian.PutUint64(mmapData[24:32], uint64(offset))
-		binary.LittleEndian.PutUint64(mmapData[32:40], s.indexedCount())
-		binary.LittleEndian.PutUint32(mmapData[56:60], crc32.Checksum(mmapData[0:56], crcTable))
-		s.zeroDiscardedTail(offset, s.mmapSize)
-		if err := s.Sync(); err != nil {
-			return nil, fmt.Errorf("sync recovered segment %d: %w", id, err)
+		if err := s.repairUnsealed(offset); err != nil {
+			return nil, err
 		}
 	}
 
 	opened = true
 	return s, nil
+}
+
+// repairUnsealed records the recovered end and count of an unsealed segment
+// being opened, and clears everything after the valid prefix. A crash can
+// leave a later record intact behind a torn one; without clearing, a same-size
+// append would reconnect it. It makes both durable before the segment accepts
+// appends.
+func (seg *Segment) repairUnsealed(end int64) error {
+	binary.LittleEndian.PutUint64(seg.mmapData[24:32], uint64(end))
+	binary.LittleEndian.PutUint64(seg.mmapData[32:40], seg.indexedCount())
+	// A torn seal may have stored the sealed flag; the segment is open again
+	// and its footer is cleared below. A no-op otherwise.
+	flags := binary.LittleEndian.Uint32(seg.mmapData[40:44])
+	binary.LittleEndian.PutUint32(seg.mmapData[40:44], flags&^FlagSealed|FlagActive)
+	binary.LittleEndian.PutUint32(seg.mmapData[56:60], crc32.Checksum(seg.mmapData[0:56], crcTable))
+	seg.zeroDiscardedTail(end, seg.mmapSize)
+	if err := seg.Sync(); err != nil {
+		return fmt.Errorf("sync recovered segment %d: %w", seg.id, err)
+	}
+	return nil
+}
+
+// readExistingHeader validates an existing segment's header and returns the
+// offset appends resume from. torn reports a header CRC mismatch, which is
+// handled as an unsealed segment; see decodeHeaderForOpen.
+func (seg *Segment) readExistingHeader() (int64, bool, error) {
+	meta, torn, err := decodeHeaderForOpen(seg.path, seg.mmapData[:segmentHeaderSize])
+	if err != nil {
+		return 0, false, err
+	}
+
+	if meta.Magic != segmentMagicNumber || meta.Version != segmentHeaderVersion {
+		return 0, false, fmt.Errorf("unsupported WAL segment format: magic %08x version %d, want %08x version %d",
+			meta.Magic, meta.Version, segmentMagicNumber, segmentHeaderVersion)
+	}
+
+	if !torn && IsSealed(meta.Flags) && (meta.WriteOffset < segmentHeaderSize || meta.WriteOffset > seg.mmapSize) {
+		return 0, false, fmt.Errorf("segment write offset %d outside file size %d", meta.WriteOffset, seg.mmapSize)
+	}
+
+	storedMarker := binary.LittleEndian.Uint32(seg.mmapData[52:56])
+	if seg.markerValidator != nil {
+		if err := seg.markerValidator(storedMarker); err != nil {
+			return 0, false, err
+		}
+	}
+
+	if IsSealed(meta.Flags) && !torn {
+		// for the sealed Segment our active offset is already saved
+		seg.isSealed.Store(true)
+		return meta.WriteOffset, false, nil
+	}
+	// while we trust the write offset we are scanning the Segment
+	// to find the true end of valid data for safe appends,
+	// while in most cases this would not happen but if crashed
+	// we don't know if the written header metadata offset is valid enough.
+	return seg.scanForLastOffset(), torn, nil
+}
+
+// decodeHeaderForOpen decodes an existing segment's header. It reports a CRC
+// mismatch as torn instead of failing.
+//
+// Write updates the header in several stores after each record, and
+// WALog.Sync flushes without holding the writer lock, so a flush can persist a
+// header between those stores; the kernel's own writeback can too. A crash
+// before the next flush leaves a header whose CRC does not match. That is a
+// header update that did not reach disk, which recovery already handles: the
+// caller treats the segment as unsealed, scans its records and rebuilds the
+// header. Magic, version and marker never change after creation and are still
+// checked by the caller; the first log index is checked by
+// checkTornFirstLogIndex.
+func decodeHeaderForOpen(path string, buf []byte) (meta *SegmentHeader, torn bool, err error) {
+	meta, err = decodeSegmentHeader(buf)
+	if errors.Is(err, errSegmentHeaderCRC) {
+		slog.Warn("[walfs]",
+			slog.String("message", "Segment header CRC mismatch: rebuilding header from records"),
+			slog.String("segment", path),
+			slog.String("error", err.Error()),
+		)
+		return parseSegmentHeader(buf), true, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to decode metadata: %w", err)
+	}
+	return meta, false, nil
+}
+
+// checkTornFirstLogIndex checks the first log index of a segment whose header
+// CRC did not match: it must continue the previous segment's indexes, which
+// recovery passes in with withExpectedFirstLogIndex.
+func (seg *Segment) checkTornFirstLogIndex() error {
+	if seg.expectedFirstLogIndex == 0 || seg.indexedCount() == 0 || seg.firstLogIndex == seg.expectedFirstLogIndex {
+		return nil
+	}
+	return fmt.Errorf("segment %d: header CRC mismatch and first log index %d, want %d",
+		seg.id, seg.firstLogIndex, seg.expectedFirstLogIndex)
 }
 
 // setupIndex installs the in-memory index when a segment is opened: a

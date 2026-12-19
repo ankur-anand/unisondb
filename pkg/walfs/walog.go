@@ -267,7 +267,7 @@ func NewWALog(dir string, ext string, opts ...WALogOptions) (*WALog, error) {
 }
 
 // openSegment opens segment with the provided ID.
-func (wl *WALog) openSegment(id uint32) (*Segment, error) {
+func (wl *WALog) openSegment(id uint32, extra ...func(*Segment)) (*Segment, error) {
 	segmentPath := SegmentFileName(wl.dir, wl.ext, id)
 
 	isNew, err := isNewSegment(segmentPath)
@@ -287,6 +287,7 @@ func (wl *WALog) openSegment(id uint32) (*Segment, error) {
 		opts = append(opts, WithSegmentCustomMarkerValidator(wl.markerValidator))
 	}
 
+	opts = append(opts, extra...)
 	seg, err := OpenSegmentFile(wl.dir, wl.ext, id, opts...)
 	if err != nil {
 		return nil, err
@@ -321,8 +322,17 @@ func (wl *WALog) recoverSegments() error {
 		return nil
 	}
 
+	var prev *Segment
 	for i, id := range segmentIDs {
-		seg, err := wl.openSegment(id)
+		var extra []func(*Segment)
+		if prev != nil {
+			// If this segment's header must be rebuilt, its first index must
+			// continue the previous segment's.
+			if first, count := prev.firstLSN.Load(), prev.indexedCount(); first > 0 && count > 0 {
+				extra = append(extra, withExpectedFirstLogIndex(first+count))
+			}
+		}
+		seg, err := wl.openSegment(id, extra...)
 		if err != nil {
 			return fmt.Errorf("failed to open segment %d: %w", id, err)
 		}
@@ -334,6 +344,7 @@ func (wl *WALog) recoverSegments() error {
 		}
 		wl.segments[id] = seg
 		wl.currentSegment = seg
+		prev = seg
 	}
 
 	// A crash after sealing the last segment but before its successor was
