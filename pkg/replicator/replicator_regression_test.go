@@ -12,9 +12,8 @@ import (
 )
 
 func TestReplicator_ResumeAtTailWaitsForAppend(t *testing.T) {
-	engine, err := dbkernel.NewStorageEngine(t.TempDir(), "resume_at_tail", dbkernel.NewDefaultEngineConfig())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, engine.Close(context.Background())) })
+	// Records are synced on write, so the resume record is durable and skipped.
+	engine := newSyncOnWriteEngine(t, "resume_at_tail")
 	require.NoError(t, engine.PutKV([]byte("key"), []byte("value")))
 
 	startLSN := engine.OpsReceivedCount()
@@ -25,14 +24,16 @@ func TestReplicator_ResumeAtTailWaitsForAppend(t *testing.T) {
 		}
 	})
 	recordsChan := make(chan []*v1.WALRecord, 1)
+	wait := engine.PrepareDurableWait()
 	require.ErrorIs(t, rep.replicateFromReader(context.Background(), recordsChan), dbkernel.ErrNoNewData)
 	require.Empty(t, recordsChan, "the resume record must not be sent again")
 
+	// Caught up with nothing unsynced: the replicator's wait must block.
 	waitResult := make(chan error, 1)
 	waitDone := make(chan struct{})
 	go func() {
 		defer close(waitDone)
-		waitResult <- engine.WaitForAppendOrDone(rep.ctxDone, &rep.lastOffset)
+		waitResult <- engine.WaitForDurableOrDone(rep.ctxDone, wait)
 	}()
 	t.Cleanup(func() {
 		close(rep.ctxDone)

@@ -267,6 +267,13 @@ func WithActiveTail(enabled bool) ReaderOption {
 	}
 }
 
+// WithDurableOnly makes the reader return only records that have been synced to disk.
+func WithDurableOnly(enabled bool) ReaderOption {
+	return func(r *Reader) {
+		r.durableOnly = enabled
+	}
+}
+
 // Reader provides a forward-only iterator over WAL records and is not concurrent safe.
 type Reader struct {
 	appendReader   *walfs.Reader
@@ -274,7 +281,15 @@ type Reader struct {
 	namespace      string
 	taggedScope    umetrics.Scope
 	withActiveTail bool
+	durableOnly    bool
 	readCount      int
+}
+
+func (r *Reader) walfsOptions() []walfs.ReaderOption {
+	if r.durableOnly {
+		return []walfs.ReaderOption{walfs.WithDurableOnly()}
+	}
+	return nil
 }
 
 // Next returns the next chunk data and its position in the WAL.
@@ -346,7 +361,7 @@ func (w *WalIO) NewReader(options ...ReaderOption) (*Reader, error) {
 		opt(reader)
 	}
 
-	reader.appendReader = w.appendLog.NewReader()
+	reader.appendReader = w.appendLog.NewReader(reader.walfsOptions()...)
 
 	w.taggedScope.Counter(metricsReaderCreatedTotal).Inc(1)
 	return reader, nil
@@ -363,7 +378,7 @@ func (w *WalIO) NewReaderWithStart(offset *Offset, options ...ReaderOption) (*Re
 		opt(reader)
 	}
 
-	underlyingReader, err := w.appendLog.NewReaderWithStart(*offset)
+	underlyingReader, err := w.appendLog.NewReaderWithStart(*offset, reader.walfsOptions()...)
 	if err != nil {
 		return nil, err
 	}

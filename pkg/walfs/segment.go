@@ -235,8 +235,18 @@ type Segment struct {
 	mmapData    mmap.MMap
 	mmapSize    int64
 	writeOffset atomic.Int64
-	closed      atomic.Bool
-	header      []byte
+	// syncedOffset is the end of the bytes known to be on disk. It only moves
+	// forward after a flush returns, except when truncation lowers it.
+	syncedOffset atomic.Int64
+	// syncMu orders advancing syncedOffset against truncation lowering it.
+	// truncEpoch counts truncations: a sync that overlapped one must not
+	// advance syncedOffset, since its end may cover bytes cleared and then
+	// rewritten after its flush.
+	syncMu     sync.Mutex
+	truncEpoch uint64
+	onSynced   func()
+	closed     atomic.Bool
+	header     []byte
 
 	refCount          atomic.Int64
 	state             atomic.Int64
@@ -277,6 +287,13 @@ func WithSegmentDirectorySyncer(syncer DirectorySyncer) func(*Segment) {
 		if syncer != nil {
 			s.dirSyncer = syncer
 		}
+	}
+}
+
+// WithSegmentSyncHook sets a function called each time the synced offset advances.
+func WithSegmentSyncHook(fn func()) func(*Segment) {
+	return func(s *Segment) {
+		s.onSynced = fn
 	}
 }
 
@@ -364,6 +381,9 @@ func OpenSegmentFile(dirPath, extName string, id uint32, opts ...func(*Segment))
 		return nil, err
 	}
 	s.writeOffset.Store(offset)
+	// A sealed segment was synced when it was sealed; an unsealed one is
+	// synced below before it accepts appends.
+	s.syncedOffset.Store(offset)
 
 	if !isNew {
 		s.firstLogIndex = binary.LittleEndian.Uint64(mmapData[44:52])
@@ -810,11 +830,8 @@ func (seg *Segment) Write(data []byte, logIndex uint64) (RecordPosition, error) 
 
 	seg.appendIndexEntry(offset)
 
-	// MSync if option is set
-	if seg.syncOption == MsyncOnWrite {
-		if err := seg.mmapData.Flush(); err != nil {
-			return NilRecordPosition, fmt.Errorf("%w: mmap flush error after write: %w", ErrFsync, err)
-		}
+	if err := seg.msyncOnWrite(newOffset); err != nil {
+		return NilRecordPosition, fmt.Errorf("%w: mmap flush error after write: %w", ErrFsync, err)
 	}
 
 	return RecordPosition{
@@ -943,11 +960,8 @@ func (seg *Segment) WriteBatch(records [][]byte, logIndexes []uint64) ([]RecordP
 		seg.appendIndexEntry(positions[i].Offset)
 	}
 
-	// MSync if option is set
-	if seg.syncOption == MsyncOnWrite {
-		if err := seg.mmapData.Flush(); err != nil {
-			return positions, recordsToWrite, fmt.Errorf("%w: mmap flush error after batch write: %w", ErrFsync, err)
-		}
+	if err := seg.msyncOnWrite(newOffset); err != nil {
+		return positions, recordsToWrite, fmt.Errorf("%w: mmap flush error after batch write: %w", ErrFsync, err)
 	}
 
 	// Return partial success if we couldn't write all records
@@ -1033,6 +1047,11 @@ func (seg *Segment) Sync() error {
 		return ErrClosed
 	}
 
+	// Take the epoch, then the end, before flushing: bytes appended during
+	// the flush may not be covered by it, and a truncation after the epoch
+	// was taken voids the end.
+	epoch := seg.syncEpoch()
+	end := seg.writeOffset.Load()
 	if err := seg.mmapData.Flush(); err != nil {
 		return fmt.Errorf("mmap flush error: %w", err)
 	}
@@ -1041,7 +1060,50 @@ func (seg *Segment) Sync() error {
 		return fmt.Errorf("fsync error: %w", err)
 	}
 
+	seg.markSynced(end, epoch)
 	return nil
+}
+
+// msyncOnWrite flushes the mapping after a write when MsyncOnWrite is set.
+func (seg *Segment) msyncOnWrite(end int64) error {
+	if seg.syncOption != MsyncOnWrite {
+		return nil
+	}
+	epoch := seg.syncEpoch()
+	if err := seg.mmapData.Flush(); err != nil {
+		return err
+	}
+	seg.markSynced(end, epoch)
+	return nil
+}
+
+// syncEpoch returns the truncation epoch a sync must still match when it
+// finishes.
+func (seg *Segment) syncEpoch() uint64 {
+	seg.syncMu.Lock()
+	defer seg.syncMu.Unlock()
+	return seg.truncEpoch
+}
+
+// markSynced advances the synced offset to end, unless a truncation ran since
+// epoch was taken. Concurrent syncs may finish out of order, so it never moves
+// the offset backwards.
+func (seg *Segment) markSynced(end int64, epoch uint64) {
+	seg.syncMu.Lock()
+	if epoch != seg.truncEpoch || end <= seg.syncedOffset.Load() {
+		seg.syncMu.Unlock()
+		return
+	}
+	seg.syncedOffset.Store(end)
+	seg.syncMu.Unlock()
+	if seg.onSynced != nil {
+		seg.onSynced()
+	}
+}
+
+// SyncedOffset returns the end of the bytes known to be on disk.
+func (seg *Segment) SyncedOffset() int64 {
+	return seg.syncedOffset.Load()
 }
 
 // fsyncFile is replaced in tests to inject fsync failures.
@@ -1056,9 +1118,12 @@ func (seg *Segment) MSync() error {
 		return ErrClosed
 	}
 
+	epoch := seg.syncEpoch()
+	end := seg.writeOffset.Load()
 	if err := seg.mmapData.Flush(); err != nil {
 		return fmt.Errorf("mmap flush error: %w", err)
 	}
+	seg.markSynced(end, epoch)
 	return nil
 }
 
@@ -1237,6 +1302,8 @@ type SegmentReader struct {
 	readOffset       int64
 	lastRecordOffset int64
 	closed           atomic.Bool
+	// durableOnly stops the reader at the synced offset instead of the write offset.
+	durableOnly bool
 }
 
 // Close closes the SegmentReader and decrements the segment's reference count.
@@ -1289,10 +1356,18 @@ func (r *SegmentReader) Next() ([]byte, RecordPosition, error) {
 	}
 
 	isSealed := r.segment.isSealed.Load()
-	writeOffset := r.segment.WriteOffset()
+	// Sealing syncs the segment first, so a sealed segment's synced offset is
+	// its write offset and EOF is reached the same way.
+	limit := r.segment.WriteOffset()
+	if r.durableOnly {
+		limit = r.segment.SyncedOffset()
+	}
 
-	if r.readOffset >= writeOffset {
-		if isSealed {
+	if r.readOffset >= limit {
+		// EOF moves the reader to the next segment. A durable-only reader
+		// must not take it below the write offset, or it would skip records
+		// not yet synced; sealing syncs first, so this only guards that rule.
+		if isSealed && r.readOffset >= r.segment.WriteOffset() {
 			return nil, NilRecordPosition, io.EOF
 		}
 		return nil, NilRecordPosition, ErrNoNewData
@@ -1387,6 +1462,14 @@ func (seg *Segment) prepareTruncateLocked(logIndex uint64) ([]segmentIndexEntry,
 func (seg *Segment) applyTruncate(entries []segmentIndexEntry) error {
 	last := entries[len(entries)-1]
 	end := int64(last.Offset) + recordOverhead(int64(last.Length))
+	// Lower the synced offset first so a durable-only reader never reads the
+	// tail being cleared, and void syncs in flight.
+	seg.syncMu.Lock()
+	seg.truncEpoch++
+	if end < seg.syncedOffset.Load() {
+		seg.syncedOffset.Store(end)
+	}
+	seg.syncMu.Unlock()
 	// Clear the entire unused tail, including bytes beyond a stale write offset
 	// and a sealed segment's footer.
 	seg.zeroDiscardedTail(end, seg.mmapSize)
