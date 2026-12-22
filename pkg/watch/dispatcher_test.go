@@ -3,6 +3,8 @@ package watch
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -17,14 +19,13 @@ type delivery struct {
 }
 
 type fakeSub struct {
-	mu        sync.Mutex
-	got       []delivery
-	refuse    bool
-	detached  []uint64
-	delivered chan struct{}
+	mu       sync.Mutex
+	got      []delivery
+	refuse   bool
+	detached []uint64
 }
 
-func newFakeSub() *fakeSub { return &fakeSub{delivered: make(chan struct{}, 1024)} }
+func newFakeSub() *fakeSub { return &fakeSub{} }
 
 func (f *fakeSub) Deliver(lsn uint64, hits []Hit) bool {
 	f.mu.Lock()
@@ -33,7 +34,6 @@ func (f *fakeSub) Deliver(lsn uint64, hits []Hit) bool {
 		return false
 	}
 	f.got = append(f.got, delivery{lsn: lsn, hits: hits})
-	f.delivered <- struct{}{}
 	return true
 }
 
@@ -281,5 +281,189 @@ func TestConcurrentWatchersAndBatches(t *testing.T) {
 			last = d.lsn
 			require.NotEmpty(t, d.hits)
 		}
+	}
+}
+
+func TestWatchManyIsAllOrNothing(t *testing.T) {
+	h := start(t, 5)
+	sub := newFakeSub()
+	ctx := context.Background()
+
+	lsn, err := h.d.WatchMany(ctx, sub, []WatchSpec{{1, Exact("a")}, {2, Prefix("b/")}, {3, Exact("c")}})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(5), lsn, "all watches start after one LSN")
+
+	_, err = h.d.WatchMany(ctx, sub, []WatchSpec{{4, Exact("d")}, {2, Exact("e")}})
+	require.ErrorIs(t, err, ErrDuplicateWatch, "ID already in use")
+	_, err = h.d.WatchMany(ctx, sub, []WatchSpec{{5, Exact("f")}, {5, Exact("g")}})
+	require.ErrorIs(t, err, ErrDuplicateWatch, "ID repeated in the call")
+	other := newFakeSub()
+	_, err = h.d.WatchMany(ctx, other, []WatchSpec{{1, Exact("h")}, {1, Exact("h")}})
+	require.ErrorIs(t, err, ErrDuplicateWatch)
+
+	st := h.sync(t)
+	assert.Equal(t, 3, st.Watches, "failed calls registered nothing")
+	assert.Equal(t, 1, st.Subscribers, "failed call left no empty subscriber behind")
+
+	// IDs from failed calls are still free.
+	_, err = h.d.WatchMany(ctx, sub, []WatchSpec{{4, Exact("d")}, {5, Exact("f")}})
+	require.NoError(t, err)
+
+	_, err = h.d.WatchMany(ctx, sub, make([]WatchSpec, MaxWatchMany+1))
+	require.ErrorIs(t, err, ErrTooManyWatches)
+
+	lsn, err = h.d.WatchMany(ctx, other, nil)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(5), lsn)
+	assert.Equal(t, 1, h.sync(t).Subscribers, "an empty call adds no subscriber")
+
+	h.batches <- kv(6, "a", "b/x", "d", "h")
+	h.sync(t)
+	assert.Equal(t, []string{"6:a[1]", "6:b/x[2]", "6:d[4]"}, keysOf(sub.deliveries()))
+	assert.Empty(t, other.deliveries())
+}
+
+// greedySub appends to the hits it is given, as a careless subscriber might.
+type greedySub struct{ got [][]Hit }
+
+func (g *greedySub) Deliver(_ uint64, hits []Hit) bool {
+	hits[0].WatchIDs = append(hits[0].WatchIDs, 999)
+	hits = append(hits, Hit{WatchIDs: []uint32{999}})
+	g.got = append(g.got, hits)
+	return true
+}
+func (g *greedySub) Detached(uint64) {}
+
+func TestSubscriberCannotOverwriteAnother(t *testing.T) {
+	h := start(t, 0)
+	ctx := context.Background()
+	a, b, c := &greedySub{}, &greedySub{}, &greedySub{}
+	for _, s := range []*greedySub{a, b, c} {
+		_, err := h.d.WatchMany(ctx, s, []WatchSpec{{1, Prefix("k")}, {2, Exact("k1")}})
+		require.NoError(t, err)
+	}
+	h.batches <- kv(1, "k1", "k2")
+	h.sync(t)
+	for name, s := range map[string]*greedySub{"a": a, "b": b, "c": c} {
+		require.Len(t, s.got, 1, name)
+		hits := s.got[0]
+		require.Len(t, hits, 3, name)
+		assert.ElementsMatch(t, []uint32{1, 2, 999}, hits[0].WatchIDs, name)
+		assert.Equal(t, "k2", string(hits[1].Event.Key), name)
+		assert.Equal(t, []uint32{1}, hits[1].WatchIDs, name)
+	}
+}
+
+// TestDispatchMatchesBruteForce runs random watches, unwatches, removals,
+// refusals and batches, and checks every delivery against a model that
+// tests every watch against every event.
+func TestDispatchMatchesBruteForce(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 3))
+	keys := []string{"a", "a/1", "a/2", "a/2/x", "b", "b/1", "b/2/y", "c"}
+	randPattern := func() Pattern {
+		k := keys[r.IntN(len(keys))]
+		if r.IntN(2) == 0 {
+			return Exact(k)
+		}
+		return Prefix(k[:r.IntN(len(k)+1)])
+	}
+
+	h := start(t, 0)
+	ctx := context.Background()
+	subs := make([]*fakeSub, 6)
+	model := make([]map[uint32]Pattern, len(subs))
+	nextID := make([]uint32, len(subs))
+	want := make([][]string, len(subs))
+	for i := range subs {
+		subs[i] = newFakeSub()
+		model[i] = map[uint32]Pattern{}
+	}
+	var lsn uint64
+
+	for step := 0; step < 3000; step++ {
+		i := r.IntN(len(subs))
+		switch op := r.IntN(10); {
+		case op < 3:
+			var specs []WatchSpec
+			for n := 1 + r.IntN(4); n > 0; n-- {
+				nextID[i]++
+				specs = append(specs, WatchSpec{nextID[i], randPattern()})
+			}
+			if r.IntN(10) == 0 { // a bad call must change nothing
+				specs = append(specs, specs[0])
+				_, err := h.d.WatchMany(ctx, subs[i], specs)
+				require.ErrorIs(t, err, ErrDuplicateWatch)
+				break
+			}
+			_, err := h.d.WatchMany(ctx, subs[i], specs)
+			require.NoError(t, err)
+			for _, w := range specs {
+				model[i][w.ID] = w.Pattern
+			}
+		case op < 4:
+			for id := range model[i] {
+				_, err := h.d.Unwatch(ctx, subs[i], id)
+				require.NoError(t, err)
+				delete(model[i], id)
+				break
+			}
+		case op < 5 && r.IntN(4) == 0:
+			require.NoError(t, h.d.RemoveSubscriber(ctx, subs[i]))
+			clear(model[i])
+		default:
+			lsn++
+			var ks []string
+			for n := 1 + r.IntN(5); n > 0; n-- {
+				ks = append(ks, keys[r.IntN(len(keys))])
+			}
+			refuser := -1
+			if r.IntN(20) == 0 {
+				refuser = i
+				subs[i].mu.Lock()
+				subs[i].refuse = true
+				subs[i].mu.Unlock()
+			}
+			h.batches <- kv(lsn, ks...)
+			h.sync(t)
+			for j := range subs {
+				var got []string
+				for _, k := range ks {
+					var ids []uint32
+					for id, p := range model[j] {
+						if p.Matches([]byte(k)) {
+							ids = append(ids, id)
+						}
+					}
+					if len(ids) > 0 {
+						slices.Sort(ids)
+						got = append(got, fmt.Sprintf("%d:%s%v", lsn, k, ids))
+					}
+				}
+				if len(got) == 0 {
+					continue
+				}
+				if j == refuser {
+					clear(model[j]) // refused: detached, watches gone
+					continue
+				}
+				want[j] = append(want[j], got...)
+			}
+			if refuser >= 0 {
+				subs[refuser].mu.Lock()
+				subs[refuser].refuse = false
+				subs[refuser].mu.Unlock()
+			}
+		}
+	}
+	for j, s := range subs {
+		var got []string
+		for _, d := range s.deliveries() {
+			for _, hit := range d.hits {
+				ids := slices.Clone(hit.WatchIDs)
+				slices.Sort(ids)
+				got = append(got, fmt.Sprintf("%d:%s%v", d.lsn, hit.Event.Key, ids))
+			}
+		}
+		assert.Equal(t, want[j], got, "subscriber %d", j)
 	}
 }
