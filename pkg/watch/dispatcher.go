@@ -92,6 +92,13 @@ type found struct {
 // batch does not pin a huge buffer.
 const maxKeptFound = 1 << 16
 
+// maxArenaHits is the most hits (one changed key for one subscriber) a batch
+// may have and still share one arena. A subscriber holding any of its hits
+// keeps the whole arena alive, so this bounds what one queued batch can pin:
+// about 36 bytes per hit, so 36 KB. Bigger batches give each subscriber its
+// own slices, so a slow subscriber holds only its own hits.
+const maxArenaHits = 1024
+
 type ref struct {
 	s  *subState
 	id uint32
@@ -280,22 +287,31 @@ func (d *Dispatcher) addHit(r ref) {
 	d.found = append(d.found, found{s: s, ev: d.cur, id: r.id})
 }
 
-// group builds every subscriber's hits for the batch in two allocations: one
-// arena of hits and one of watch IDs, carved into capped per-subscriber
-// slices so a subscriber appending to its own slice cannot overwrite another's.
+// group builds every subscriber's hits for the batch. Up to maxArenaHits it
+// uses two allocations: one arena of hits and one of watch IDs, carved into
+// capped per-subscriber slices so a subscriber appending to its own slice
+// cannot overwrite another's. Above that, each subscriber gets its own
+// exactly sized slices.
 func (d *Dispatcher) group() {
 	var nHits int
 	for _, s := range d.touched {
 		nHits += s.nHits
 	}
-	hits := make([]Hit, nHits)
-	ids := make([]uint32, len(d.found))
-	var h, i int
-	for _, s := range d.touched {
-		s.hits = hits[h : h : h+s.nHits]
-		s.ids = ids[i : i : i+s.nIDs]
-		h += s.nHits
-		i += s.nIDs
+	if nHits > maxArenaHits {
+		for _, s := range d.touched {
+			s.hits = make([]Hit, 0, s.nHits)
+			s.ids = make([]uint32, 0, s.nIDs)
+		}
+	} else {
+		hits := make([]Hit, nHits)
+		ids := make([]uint32, len(d.found))
+		var h, i int
+		for _, s := range d.touched {
+			s.hits = hits[h : h : h+s.nHits]
+			s.ids = ids[i : i : i+s.nIDs]
+			h += s.nHits
+			i += s.nIDs
+		}
 	}
 	for _, f := range d.found {
 		s := f.s

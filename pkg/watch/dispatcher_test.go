@@ -467,3 +467,51 @@ func TestDispatchMatchesBruteForce(t *testing.T) {
 		assert.Equal(t, want[j], got, "subscriber %d", j)
 	}
 }
+
+// collectSub keeps the last hits slice it was given.
+type collectSub struct{ hits []Hit }
+
+func (c *collectSub) Deliver(_ uint64, hits []Hit) bool { c.hits = hits; return true }
+func (c *collectSub) Detached(uint64)                   {}
+
+// TestBigBatchesDoNotShareAnArena drives dispatch directly to count its
+// allocations: a small batch shares one arena (2 allocations), a big one gives
+// each subscriber its own slices (2 per subscriber).
+func TestBigBatchesDoNotShareAnArena(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		subs   int
+		allocs float64
+	}{
+		{"small batch shares one arena", maxArenaHits / 2, 2},
+		{"big batch gives each subscriber its own slices", maxArenaHits/2 + 1, 2 * float64(maxArenaHits/2+1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDispatcher(0, nil)
+			subs := make([]*collectSub, tc.subs)
+			for i := range subs {
+				subs[i] = &collectSub{}
+				s := &subState{sub: subs[i], watches: map[uint32]Pattern{1: Prefix("k"), 2: Exact("k1")}}
+				d.subs[subs[i]] = s
+				d.matcher.Add(Prefix("k"), ref{s, 1})
+				d.matcher.Add(Exact("k1"), ref{s, 2})
+			}
+			b := kv(1, "k1", "k2") // 2 hits per subscriber
+			require.NoError(t, d.dispatch(b))
+			allocs := testing.AllocsPerRun(20, func() {
+				b.LSN++
+				_ = d.dispatch(b)
+			})
+			assert.Equal(t, tc.allocs, allocs)
+
+			for _, s := range subs {
+				require.Len(t, s.hits, 2)
+				assert.Equal(t, 2, cap(s.hits), "capped to its own hits")
+				assert.Equal(t, "k1", string(s.hits[0].Event.Key))
+				assert.ElementsMatch(t, []uint32{1, 2}, s.hits[0].WatchIDs)
+				assert.Equal(t, "k2", string(s.hits[1].Event.Key))
+				assert.Equal(t, []uint32{1}, s.hits[1].WatchIDs)
+			}
+		})
+	}
+}
