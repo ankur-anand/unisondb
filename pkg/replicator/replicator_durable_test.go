@@ -51,10 +51,22 @@ func TestReplicator_DurableOnlyDoesNotShipUnsynced(t *testing.T) {
 	require.ErrorIs(t, rep.replicateFromReader(context.Background(), recordsChan), dbkernel.ErrNoNewData)
 	require.Empty(t, recordsChan, "an unsynced record must not be shipped")
 
-	// Unsynced data exists, so the wait asks for a sync and returns once it lands.
-	wait := engine.PrepareDurableWait()
-	require.NoError(t, engine.WaitForDurableOrDone(make(chan struct{}), wait))
-	require.ErrorIs(t, rep.replicateFromReader(context.Background(), recordsChan), dbkernel.ErrNoNewData)
+	// Unsynced data exists, so the wait asks for a sync. The wait can return
+	// before the sync lands (after durableRetryInterval), so loop as Replicate
+	// does: snapshot the wait, read, and wait only if nothing shipped. Taking
+	// the snapshot before the read means a sync landing in between is not
+	// missed.
+	deadline := make(chan struct{})
+	timer := time.AfterFunc(10*time.Second, func() { close(deadline) })
+	defer timer.Stop()
+	for {
+		wait := engine.PrepareDurableWait()
+		require.ErrorIs(t, rep.replicateFromReader(context.Background(), recordsChan), dbkernel.ErrNoNewData)
+		if len(recordsChan) > 0 {
+			break
+		}
+		require.NoError(t, engine.WaitForDurableOrDone(deadline, wait), "synced record was never shipped")
+	}
 	require.Len(t, recordsChan, 1)
 	batch := <-recordsChan
 	defer ReleaseRecords(batch)
