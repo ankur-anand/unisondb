@@ -8,6 +8,7 @@ require (
 	github.com/anishathalye/porcupine v1.0.3
 	github.com/ankur-anand/objlog v0.0.0-20260831033720-0eb164c2159b
 	github.com/ankur-anand/unisondb/plugin/notifier/zeromq v0.0.0-00010101000000-000000000000
+	github.com/armon/go-radix v1.0.0
 	github.com/aws/aws-sdk-go-v2/config v1.32.2
 	github.com/aws/aws-sdk-go-v2/credentials v1.19.2
 	github.com/bits-and-blooms/bloom/v3 v3.7.1
